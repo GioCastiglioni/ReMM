@@ -385,3 +385,68 @@ class ImageCaptionDatasetMMSSL(ImageCaptionDatasetBase):
 if __name__ == "__main__":
     ds = ImageCaptionDatasetCLIP("redcaps", "/data/redcaps/images", "/data/redcaps/annotations")
     print(ds[0])
+
+# FactorCL's image-text code (IRFL) passes every image, augmented or not, through CLIPProcessor:
+# shortest side to 224 (bicubic), centre crop, CLIP's normalisation.
+CLIP_MEAN = (0.48145466, 0.4578275, 0.40821073)
+CLIP_STD = (0.26862954, 0.26130258, 0.27577711)
+
+
+def clip_transform():
+    return transforms.Compose([
+        transforms.Resize(224, interpolation=transforms.InterpolationMode.BICUBIC),
+        transforms.CenterCrop(224),
+        lambda x: x.convert('RGB'),
+        transforms.ToTensor(),
+        transforms.Normalize(CLIP_MEAN, CLIP_STD)
+    ])
+
+
+class _CropAtOwnSize:
+    """FactorCL's `RandomResizedCrop(size=img.size, scale=(0.2, 1.))`. torchvision reads `size` as
+    (h, w) and PIL gives (w, h), so a non-square crop comes back with its sides swapped before
+    CLIPProcessor; kept as they wrote it."""
+
+    def __call__(self, img):
+        return transforms.RandomResizedCrop(size=img.size, scale=(0.2, 1.))(img)
+
+
+def fcl_image_augment(kind: str):
+    """FactorCL's IRFL augmentations: `augment_image` ("crop") and `augment_image_unique`
+    ("unique", the same without the crop)."""
+    flip_jitter = [transforms.RandomHorizontalFlip(),
+                   transforms.RandomApply([transforms.ColorJitter(0.4, 0.4, 0.4, 0.1)], p=0.8)]
+    if kind == "crop":
+        return transforms.Compose([_CropAtOwnSize()] + flip_jitter)
+    if kind == "unique":
+        return transforms.Compose(flip_jitter)
+    raise ValueError(f"Unknown FactorCL image augmentation: {kind}")
+
+
+def fcl_text_augment(text: str) -> str:
+    """FactorCL's `augment_text`: drop one random word."""
+    words = text.split(" ")
+    i = np.random.choice(len(words))
+    return " ".join(words[:i] + words[i + 1:])
+
+
+class FCLImageTextDataset(torch.utils.data.Dataset):
+    """((image, text), (augmented image, augmented text)) for pl_modules.fcl, from a dataset
+    exposing `get_raw_item(i) -> (PIL image, text, label)`. With `aug="none"` (FactorCL's SimCLR,
+    which trains on plain pairs) the second view is the first one."""
+
+    def __init__(self, base, transform, aug: str):
+        self.base = base
+        self.transform = transform
+        self.aug = aug
+        self.augment = None if aug == "none" else fcl_image_augment(aug)
+
+    def __len__(self):
+        return len(self.base)
+
+    def __getitem__(self, i):
+        img, text, _ = self.base.get_raw_item(i)
+        view = (self.transform(img), text)
+        if self.augment is None:
+            return view, view
+        return view, (self.transform(self.augment(img)), fcl_text_augment(text))

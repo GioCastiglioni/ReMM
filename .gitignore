@@ -1,0 +1,13 @@
+**/__pycache__/
+**/outputs/
+**/lightning_logs/
+**/wandb/
+**/checkpoints/
+**/results/
+**/multirun/
+*.bak*
+slurm_out/
+
+# outputs of the analysis scripts
+analysis/*/
+analysis/*.json

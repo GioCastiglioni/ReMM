@@ -9,7 +9,7 @@ import re
 from torchvision import transforms
 from sklearn.preprocessing import MultiLabelBinarizer
 # Local import
-from dataset.img_caption import ImageCaptionDataModule
+from dataset.img_caption import ImageCaptionDataModule, FCLImageTextDataset, clip_transform
 from utils import GaussianBlur
 
 
@@ -32,7 +32,9 @@ class MMIMDBDataModule(ImageCaptionDataModule):
                  tokenizer=None,
                  batch_size: int = 32,
                  num_workers: int = 0,
-                 img_augment: Optional[str] = None
+                 img_augment: Optional[str] = None,
+                 preprocess: str = "imagenet",
+                 fcl_aug: str = "crop"
                  ):
 
         """
@@ -42,6 +44,9 @@ class MMIMDBDataModule(ImageCaptionDataModule):
         :param batch_size: Batch size to pass to Dataloaders
         :param num_workers: Number of workers to pass to Dataloaders
         :param img_augment: What specific image augmentation to perform for SSL
+        :param preprocess: "imagenet" (default) or "clip": CLIPProcessor's resizing and
+            normalisation for the unaugmented images, which pl_modules.fcl's CLIP expects
+        :param fcl_aug: augmentation of the second view in "FCL" mode (crop | unique | none)
         """
 
         super().__init__("mmimdb", model, tokenizer, batch_size, num_workers)
@@ -54,6 +59,11 @@ class MMIMDBDataModule(ImageCaptionDataModule):
             transforms.Normalize(mean=[0.485, 0.456, 0.406],
                                  std=[0.229, 0.224, 0.225])
         ])
+        if preprocess == "clip":
+            self.test_transform = clip_transform()
+        elif preprocess != "imagenet":
+            raise ValueError(f"Unknown preprocessing: {preprocess}")
+        self.fcl_aug = fcl_aug
         if img_augment is not None:
             if re.match("crop-(\d*\.?\d+)", img_augment):
                 s = float(re.match("crop-(\d*\.?\d+)", img_augment)[1])
@@ -101,13 +111,17 @@ class MMIMDBDataModule(ImageCaptionDataModule):
                                                  self.augment, "dev", self.tokenizer)
             self.test_dataset = MMIMDBDatasetSLIP(root, metadata, self.img_transform,
                                                  self.augment, "test", self.tokenizer)
-        elif self.model == "CoMM":
+        elif self.model in ("CoMM", "ReMM", "MMSD"):
             self.train_dataset = MMIMDBDatasetMMSSL(root, metadata, self.img_transform,
                                                     self.augment, self.text_augment, "train", self.tokenizer)
             self.val_dataset = MMIMDBDatasetMMSSL(root, metadata, self.img_transform, self.augment,
                                                   self.text_augment, "dev", self.tokenizer)
             self.test_dataset = MMIMDBDatasetMMSSL(root, metadata, self.img_transform, self.augment,
                                                   self.text_augment, "test", self.tokenizer)
+        elif self.model == "FCL":
+            self.train_dataset, self.val_dataset, self.test_dataset = (
+                FCLImageTextDataset(MMIMDBDatasetBase(root, metadata, split), self.test_transform, self.fcl_aug)
+                for split in ("train", "dev", "test"))
         else:
             raise ValueError(f"Unknown model: {self.model}")
 

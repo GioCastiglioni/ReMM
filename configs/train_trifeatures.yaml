@@ -1,10 +1,15 @@
 seed: 42
 mode: "train"
 
+# Fusion width for this dataset: AlexNet encoders, 512-d (CoMM appendix B.1).
+embed_dim: 512
+
 
 trainer:
   _target_: pytorch_lightning.Trainer
   accelerator: "auto" # Accelerator given to pytorch-lightning Trainer (eg `cpu` or `gpu`)
+  # "ddp" as upstream. It needs every trainable parameter to receive a gradient,
+  # which the dead AlexNet classifier head used to violate; it is frozen now.
   strategy: "ddp"
   devices: "auto"
   num_nodes: 1 # Number of distributed nodes
@@ -15,10 +20,13 @@ trainer:
   check_val_every_n_epoch: 1
   num_sanity_val_steps: 1
   inference_mode: false # avoid weird bugs during linear probing
+  # precision: deliberately unset (fp32)
 
 optim:
   lr: 3e-4
   weight_decay: 1e-4
+  # No scheduler: configure_optimizers keys off the presence of `lr_scheduler`,
+  # so this block must stay absent rather than null.
 
 
 # Define default visual encoders for bimodal trifeatures dataset

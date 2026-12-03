@@ -6,7 +6,7 @@ import torch
 import warnings
 from torchvision import transforms
 # Local import
-from dataset.img_caption import ImageCaptionDataModule
+from dataset.img_caption import ImageCaptionDataModule, FCLImageTextDataset, clip_transform
 
 
 # Disable decompression bombs warning for large images
@@ -28,7 +28,9 @@ class HatefulMemesDataModule(ImageCaptionDataModule):
                  tokenizer=None,
                  batch_size: int = 32,
                  num_workers: int = 0,
-                 augment: Optional[str] = None
+                 augment: Optional[str] = None,
+                 preprocess: str = "imagenet",
+                 fcl_aug: str = "crop"
                  ):
 
         """
@@ -39,6 +41,9 @@ class HatefulMemesDataModule(ImageCaptionDataModule):
         :param num_workers: Number of workers to pass to Dataloaders
         :param augment: Specify the augmentations strength to apply,
         e.g. "crop-0.1" from cropping from 0.1 to 1 or "crop-to-0.8" for cropping from 0 to 0.8
+        :param preprocess: "imagenet" (default) or "clip": CLIPProcessor's resizing and
+            normalisation for the unaugmented images, which pl_modules.fcl's CLIP expects
+        :param fcl_aug: augmentation of the second view in "FCL" mode (crop | unique | none)
         """
 
         super().__init__("hateful_memes", model, tokenizer, batch_size, num_workers, augment)
@@ -51,6 +56,11 @@ class HatefulMemesDataModule(ImageCaptionDataModule):
             transforms.Normalize(mean=[0.485, 0.456, 0.406],
                                  std=[0.229, 0.224, 0.225])
         ])
+        if preprocess == "clip":
+            self.test_transform = clip_transform()
+        elif preprocess != "imagenet":
+            raise ValueError(f"Unknown preprocessing: {preprocess}")
+        self.fcl_aug = fcl_aug
         self.setup("test")
 
     def setup(self, stage: str):
@@ -83,13 +93,18 @@ class HatefulMemesDataModule(ImageCaptionDataModule):
                                                  self.augment, "dev", self.tokenizer)
             self.test_dataset = HatefulMemesDatasetSLIP(root, metadata, self.img_transform,
                                                  self.augment, "dev", self.tokenizer)
-        elif self.model == "CoMM":
+        elif self.model in ("CoMM", "ReMM", "MMSD"):
             self.train_dataset = HatefulMemesDatasetMMSSL(root, metadata, self.img_transform,
                                                     self.augment, self.text_augment, "train", self.tokenizer)
             self.val_dataset = HatefulMemesDatasetMMSSL(root, metadata, self.img_transform, self.augment,
                                                   self.text_augment, "dev", self.tokenizer)
             self.test_dataset = HatefulMemesDatasetMMSSL(root, metadata, self.img_transform, self.augment,
                                                   self.text_augment, "dev", self.tokenizer)
+        elif self.model == "FCL":  # the test labels are not public, so `dev` is the test split
+            self.train_dataset, self.val_dataset, self.test_dataset = (
+                FCLImageTextDataset(HatefulMemesDatasetBase(root, metadata, split), self.test_transform,
+                                    self.fcl_aug)
+                for split in ("train", "dev", "dev"))
         else:
             raise ValueError(f"Unknown model: {self.model}")
 

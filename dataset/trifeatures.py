@@ -2,6 +2,7 @@ import numpy as np
 import scipy.ndimage
 from PIL import Image
 import torch
+import hashlib
 import os
 import re
 import json
@@ -20,17 +21,21 @@ class TrifeaturesDataModule(LightningDataModule):
                  batch_size: int = 32,
                  num_workers: int = 0,
                  augment: Optional[Tuple[str]] = None,
+                 drop_last: bool = False,
                  **kwargs):
         """
-        :param model: {'Sup', 'CLIP', 'CrossSelf', 'CoMM'}
+        :param model: {'Sup', 'CLIP', 'CrossSelf', 'CoMM', 'ReMM', 'MMSD'}
             The model defines the augmentations to apply:
                 - Sup: no augmentation, returns the image + label(s)
                 - CLIP: no augmentation, returns pairs of modalities
                 - CrossSelf: pairs of augmented images + original
                 - CoMM: augmented pairs of modalities
+                - ReMM, MMSD: augmented pairs of modalities
         :param dataset: either "bimodal" or "unimodal"
         :param batch_size: Batch size to pass to Dataloaders
         :param num_workers: Number of workers to pass to Dataloaders
+        :param drop_last: drop the last incomplete training batch, as the batch-size
+            ablation of the MultiBench datasets does
         :param kwargs: keywords args given to Trifeatures/BimodalTrifeatures dataset
         """
         super().__init__()
@@ -38,6 +43,7 @@ class TrifeaturesDataModule(LightningDataModule):
         self.model = model
         self.batch_size = batch_size
         self.num_workers = num_workers
+        self.drop_last = drop_last
         catalog_path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "catalog.json")
         with open(catalog_path) as f:
             self.catalog = json.load(f)
@@ -79,6 +85,18 @@ class TrifeaturesDataModule(LightningDataModule):
                             ], p=0.8),
                             transforms.RandomGrayscale(p=0.2),
                             transforms.RandomApply([GaussianBlur([.1, 2.])], p=0.5),
+                            transforms.RandomHorizontalFlip(),
+                            transforms.ToTensor(),
+                            normalize,
+                        ]))
+                elif aug == "crop+flip" or re.match(r"crop\+flip-(\d*\.?\d+)$", aug):
+                    # I-JEPA's augmentation: random resized crop and horizontal flip,
+                    # with none of SimCLR's photometric transforms.
+                    _m = re.match(r"crop\+flip-(\d*\.?\d+)$", aug)
+                    _lo = float(_m[1]) if _m else 0.3
+                    _augment_parsed.append(
+                        transforms.Compose([
+                            transforms.RandomResizedCrop(224, scale=(_lo, 1.0)),
                             transforms.RandomHorizontalFlip(),
                             transforms.ToTensor(),
                             normalize,
@@ -125,7 +143,7 @@ class TrifeaturesDataModule(LightningDataModule):
                                       augment=self.augment, **kwargs)
             self.val_dataset = dset(root, split="test", transform=self.img_transform,
                                     augment=self.augment, **kwargs)
-        elif self.model == "CoMM":
+        elif self.model in ("CoMM", "ReMM", "MMSD"):
             dset = TrifeaturesMMSSL if dataset == "unimodal" else BimodalTrifeaturesMMSSL
             if dataset == "unimodal":
                 kwargs.update(text_augment=(lambda x: x))
@@ -137,7 +155,7 @@ class TrifeaturesDataModule(LightningDataModule):
     def train_dataloader(self):
         return torch.utils.data.DataLoader(
             self.train_dataset, batch_size=self.batch_size, shuffle=True,
-            num_workers=self.num_workers, pin_memory=True, drop_last=False)
+            num_workers=self.num_workers, pin_memory=True, drop_last=self.drop_last)
 
     def val_dataloader(self):
         return torch.utils.data.DataLoader(
@@ -265,7 +283,7 @@ class Trifeatures(torch.utils.data.Dataset):
 
     def _check_integrity(self):
         for split in ["train", "test"]:
-            nb_images = 0
+            names = []
             pattern = r"(\w+)_(\w+)_(\w+)(_[0-9]+)?\.png"
             if not os.path.exists(os.path.join(self.root, split)):
                 return False
@@ -273,14 +291,17 @@ class Trifeatures(torch.utils.data.Dataset):
                 if os.path.isfile(os.path.join(self.root, split, f)):
                     match = re.match(pattern, f)
                     if match:
-                        nb_images += 1
+                        names.append(f)
+            nb_images = len(names)
 
             total_elements = len(self.BASE_SHAPES) * len(self.BASE_COLORS) * len(self.BASE_TEXTURES) # == 1000
             training_images = int(self.split_ratio * self.num_per_combination * total_elements)
             test_images = total_elements - int(self.split_ratio * total_elements)
             if (nb_images != training_images and split == "train") or (nb_images != test_images and split == "test"):
                 return False
-            print(f"{nb_images} images in {split} found.")
+            # The count does not pin down which combinations landed in each split.
+            fingerprint = hashlib.md5("".join(sorted(names)).encode()).hexdigest()[:8]
+            print(f"{nb_images} images in {split} found (split fingerprint {fingerprint}).")
         return True
 
     def generate_data(self):
@@ -602,7 +623,10 @@ class BimodalTrifeatures(Trifeatures):
             - "share": returns the share attribute between images
             - "unique1" or "unique2": returns the unique attribute for each modality (1 or 2)
             - "synergy": returns 1 iff synergy attribute is present in both modalities, 0 otherwise
+            - "all": returns one label per task above, in `TASKS` order
     """
+
+    TASKS = ("share", "unique1", "unique2", "synergy")
 
     def __init__(self, root: str,
                  split: str = "train",
@@ -616,7 +640,7 @@ class BimodalTrifeatures(Trifeatures):
                  transform: Optional[Callable] = None,
                  seed: int = 42):
 
-        assert task in {"share", "unique1", "unique2", "synergy"}
+        assert task in set(BimodalTrifeatures.TASKS) | {"all"}
         assert share_attr in {"shape", "texture", "color"}
         assert unique_attr in {"shape", "texture", "color"}
         for attr in synergy_attr:
@@ -633,6 +657,10 @@ class BimodalTrifeatures(Trifeatures):
         attrs = dict(color=self.color_to_index, shape=self.shape_to_index, texture=self.texture_to_index)
         synergy_attr_enc = (list(sorted(attrs[self.synergy_attr[0]].values())),
                             list(sorted(attrs[self.synergy_attr[1]].values())))
+        # M and the pair subsample must depend only on `seed`: `Trifeatures` shares
+        # this generator with `generate_data()`, which consumes it when the images
+        # are rendered in-process.
+        self.rng = np.random.default_rng(seed)
         self.correlated_feature_pairs = list(zip(synergy_attr_enc[0], self.rng.permutation(synergy_attr_enc[1])))
         self.idx_pairs = self._get_idx_pairs()
 
@@ -664,25 +692,31 @@ class BimodalTrifeatures(Trifeatures):
         subsampling = self.rng.choice(n_allowed, size=self.max_size, replace=False)
         return np.array(allowed_pairs).T[subsampling]
 
+    def _label(self, task, target1, target2):
+        attr_to_id = dict(shape=0, color=1, texture=2)
+        if task == "share":
+            # sanity check
+            assert target1[attr_to_id[self.share_attr]] == target2[attr_to_id[self.share_attr]]
+            return target1[attr_to_id[self.share_attr]]
+        elif task == "unique1":
+            return target1[attr_to_id[self.unique_attr]]
+        elif task == "unique2":
+            return target2[attr_to_id[self.unique_attr]]
+        elif task == "synergy":
+            corr_features = (target1[attr_to_id[self.synergy_attr[0]]], target2[attr_to_id[self.synergy_attr[1]]])
+            return int(corr_features in self.correlated_feature_pairs)
+        else:
+            raise ValueError(f"Unknown task: {task}")
+
     def __getitem__(self, idx):
         idx1, idx2 = self.idx_pairs[idx]
         im1, target1 = super().__getitem__(idx1)
         im2, target2 = super().__getitem__(idx2)
-        attr_to_id = dict(shape=0, color=1, texture=2)
-        if self.task == "share":
-            # sanity check
-            assert target1[attr_to_id[self.share_attr]] == target2[attr_to_id[self.share_attr]]
-            return [im1, im2], target1[attr_to_id[self.share_attr]]
-        elif self.task == "unique1":
-            return [im1, im2], target1[attr_to_id[self.unique_attr]]
-        elif self.task == "unique2":
-            return [im1, im2], target2[attr_to_id[self.unique_attr]]
-        elif self.task == "synergy":
-            corr_features = (target1[attr_to_id[self.synergy_attr[0]]], target2[attr_to_id[self.synergy_attr[1]]])
-            y = int(corr_features in self.correlated_feature_pairs)
-            return [im1, im2], y
-        else:
-            raise ValueError(f"Unknown task: {self.task}")
+        if self.task == "all":
+            return [im1, im2], torch.tensor([self._label(t, target1, target2)
+                                             for t in BimodalTrifeatures.TASKS],
+                                            dtype=torch.long)
+        return [im1, im2], self._label(self.task, target1, target2)
 
     def __len__(self):
         return len(self.idx_pairs)

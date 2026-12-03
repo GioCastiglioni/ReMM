@@ -1,0 +1,35 @@
+name: ReMM
+
+model:
+  _target_: pl_modules.remm.ReMM
+  encoder: # Multi-modal model to be trained
+    _target_: models.mmfusion.MMFusion
+    embed_dim: ${oc.select:embed_dim,512}
+    fusion: "concat"
+    pool: "cls"
+    n_heads: 8
+    n_layers: 1
+    add_bias_kv: False
+    dropout: 0
+
+  projection: # Projection head
+    _target_: pl_modules.remm.ReMM._build_mlp
+    in_dim: ${model.model.encoder.embed_dim} # MM encoder dimension
+    mlp_dim: 512 # Hidden dim of MLP projection head
+    out_dim: 256 # Output embed dim of MLP projection head
+
+  loss_kwargs:
+    variant: "remm"                # 'remm' (losses.remm_losses.WrapperLoss) | 'comm' (CoMM's original InfoNCE)
+    reconstruction: "cosine"       # 'mse' 'l1' 'huber' 'rbf' 'cosine'
+    regularization: "neg-samples"
+    reg_weight: 0.5
+    mix_rho: 0.95                  # only read by the composite regularizers (mix-*, split-*)
+    temperature: 0.1
+    sigma_max: 2.0
+    sigma_min: 0.5
+    K: 4096
+    weights: null
+    stop_grad: False
+    vicreg_inv_coeff: 25.0
+    vicreg_std_coeff: 25.0
+    vicreg_cov_coeff: 1.0

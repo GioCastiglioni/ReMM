@@ -13,26 +13,16 @@ from collections.abc import Iterable
 # Local imports
 from utils import GaussianBlur
 from dataset.affect.get_data import Affect, collate_fn_timeseries
-from dataset.mimic.get_data import MIMIC
-from dataset.robotics.multimodal_manipulation import (
-    MultimodalManipulationDataset, ProcessForce, ProcessImage)
 
 
 class MultiBenchDataModule(LightningDataModule):
-    """Create MultiBench data loaders, supporting currently 6 datasets:
-        - MIMIC (tabular + time-series) with n=36k [health recordings + patient backgrounds info]
-            Shape: tabular=(*, 5), time-series=(*, 24, 12), label=(*,) (binary 0 or 1)
-        - MOSEI (vision, text, audio) with n=22k [sentiment prediction from videos]
-            Shape: vision=(*, T, 35), audio=(*, T, 74), text=(*, T, 300), label=(*,) (continuous between [-3, 3])
+    """Create MultiBench data loaders, supporting currently 3 datasets:
         - MOSI (vision, text, audio) with n=2k [sentiment prediction from videos]
             Shape: vision=(*, T, 20), audio=(*, T, 74), text=(*, T, 300), label=(*,) (continuous between [-3, 3])
         - UR-FUNNY (vision, text, audio) with n=16k [humor prediction from videos]
             Shape: vision=(*, T, 371), audio=(*, T, 81), text=(*, T, 300), label=(*,) (binary 0 or 1)
         - MUSTARD (vision, text, audio) with n=690 [sarcasm prediction from videos]
             Shape: vision=(*, T, 371), audio=(*, T, 81), text=(*, T, 300), label=(*,) (binary 0 or 1)
-        - VISION&TOUCH (vision, force, proprioception) with n=117k (train) + 29k (test)
-            Shape: vision=(*, 3, 128, 128), force=(*, T, 6) [after truncation], proprio=(*, 8),
-                label=(*, 4) if task=="ee_yaw_next" (continuous) or (*,) if task=="contact_next" (binary)
 
         Sequence T varies for each sample in each dataset, up to 50 (max padding length).
         Each batch of data consists of pairs (X, y) where X is a tuple/list of `n` modalities and y is a Tensor.
@@ -42,11 +32,12 @@ class MultiBenchDataModule(LightningDataModule):
                  model: str,
                  batch_size: int = 32,
                  num_workers: int = 0,
+                 drop_last: bool = False,
                  **kwargs):
         """
         Args:
-            dataset: in {"mimic", "mosi", "mosei", "humor", "sarcasm", "visionandtouch", "visionandtouch-bin"}
-            model: in {'Sup', 'SupervisedClassifier','CoMM', 'CLIP', 'CMC', 'CrossSelf'}
+            dataset: in {"mosi", "humor", "sarcasm"}
+            model: in {'Sup', 'SupervisedClassifier','CoMM', 'CLIP', 'CMC', 'CrossSelf', 'FCL'}
                 The model defines the augmentations to apply:
                     - Sup, SupervisedClassifier: no augmentation, returns the modalities + label
                     - CLIP, CMC: no augmentation, returns the modalities without labels
@@ -60,6 +51,11 @@ class MultiBenchDataModule(LightningDataModule):
         self.dataset = dataset
         self.model = model
         self.batch_size = batch_size
+        # Train only. A contrastive regularizer's candidate set IS the batch, so a
+        # short final batch is a different objective, not a noisier gradient -- and
+        # its share of the steps grows with the batch size, which would confound a
+        # batch-size ablation. Eval loaders always keep every sample.
+        self.drop_last = drop_last
         self.num_workers = num_workers
         self.dataset_kwargs = kwargs
 
@@ -71,26 +67,29 @@ class MultiBenchDataModule(LightningDataModule):
             self.train_dataset = MultiBenchCLIP(self.dataset, "train", **self.dataset_kwargs)
             self.val_dataset = MultiBenchCLIP(self.dataset, "val", **self.dataset_kwargs)
             self.test_dataset = MultiBenchCLIP(self.dataset, "test", **self.dataset_kwargs)
-        elif self.model == "CoMM":
+        elif self.model in ("CoMM", "ReMM", "MMSD"):
             self.train_dataset = MultiBenchSSL(self.dataset, "train", **self.dataset_kwargs)
             self.val_dataset = MultiBenchSSL(self.dataset, "val", **self.dataset_kwargs)
             self.test_dataset = MultiBenchSSL(self.dataset, "test", **self.dataset_kwargs)
+        elif self.model == "FCL":  # pl_modules.fcl augments the batch itself, as FactorCL does
+            self.train_dataset = MultiBench(self.dataset, "train", **self.dataset_kwargs)
+            self.val_dataset = MultiBench(self.dataset, "val", **self.dataset_kwargs)
+            self.test_dataset = MultiBench(self.dataset, "test", **self.dataset_kwargs)
         elif self.model == "CrossSelf":
             self.train_dataset = MultiBenchCrossSelf(self.dataset, "train", **self.dataset_kwargs)
             self.val_dataset = MultiBenchCrossSelf(self.dataset, "val", **self.dataset_kwargs)
             self.test_dataset = MultiBenchCrossSelf(self.dataset, "test", **self.dataset_kwargs)
         elif self.model == "SupervisedClassifier":
-            cls = MultiBench if dataset == "visionandtouch" else MultiBenchSupCon
-            self.train_dataset = cls(self.dataset, "train", **self.dataset_kwargs)
-            self.val_dataset = cls(self.dataset, "val", **self.dataset_kwargs)
-            self.test_dataset = cls(self.dataset, "test", **self.dataset_kwargs)
+            self.train_dataset = MultiBenchSupCon(self.dataset, "train", **self.dataset_kwargs)
+            self.val_dataset = MultiBenchSupCon(self.dataset, "val", **self.dataset_kwargs)
+            self.test_dataset = MultiBenchSupCon(self.dataset, "test", **self.dataset_kwargs)
         else:
             raise ValueError(f"Unknown model: {self.model}")
 
     def train_dataloader(self):
         return torch.utils.data.DataLoader(
             self.train_dataset, batch_size=self.batch_size, collate_fn=self.train_dataset.collate_fn,
-            shuffle=True, num_workers=self.num_workers, pin_memory=True, drop_last=False)
+            shuffle=True, num_workers=self.num_workers, pin_memory=True, drop_last=self.drop_last)
 
     def val_dataloader(self):
         return torch.utils.data.DataLoader(
@@ -110,24 +109,11 @@ class MultiBench(Dataset):
         with open(catalog_path) as f:
             self.catalog = json.load(f)
         self.collate_fn = None
-        if dataset == "mimic":
-            self.dataset = MIMIC(self.catalog[dataset]["path"], split=split, **dataset_kwargs)
-        elif dataset in ["humor", "sarcasm", "mosi", "mosei"]:
+        if dataset in ["humor", "sarcasm", "mosi"]:
             self.dataset = Affect(self.catalog[dataset]["path"],
                                   dataset=dataset,
                                   split=split, **dataset_kwargs)
             self.collate_fn = self.collate_fn_affect
-        elif dataset in ["visionandtouch", "visionandtouch-bin"]:
-            dataset = "visionandtouch"
-            self.dataset = MultimodalManipulationDataset(
-                self.catalog[dataset]["path"],
-                split=split,
-                transform=Compose(
-                    [
-                        ProcessForce(32, "force", tanh=True),
-                        ProcessImage(128)
-                    ]),
-                **dataset_kwargs)
         else:
             raise ValueError(f"Dataset not implemented: {dataset}")
         self.modalities = self.dataset.modalities
@@ -172,8 +158,6 @@ class MultiBenchSupCon(MultiBench):
         aug_kwargs = MultiBenchAugmentations.parse_kwargs(dataset_kwargs)
         super().__init__(dataset, split, **dataset_kwargs)
         self.augment = MultiBenchAugmentations(**aug_kwargs)
-        if isinstance(self.dataset, MultimodalManipulationDataset): # removes img transform
-            self.dataset.transform.transforms = self.dataset.transform.transforms[:-1]
 
     def __getitem__(self, i):
         X, y = self.dataset[i]
@@ -195,8 +179,6 @@ class MultiBenchSSL(MultiBench):
         aug_kwargs = MultiBenchAugmentations.parse_kwargs(dataset_kwargs)
         super().__init__(dataset, split, **dataset_kwargs)
         self.augment = MultiBenchAugmentations(**aug_kwargs)
-        if isinstance(self.dataset, MultimodalManipulationDataset): # removes img transform
-            self.dataset.transform.transforms = self.dataset.transform.transforms[:-1]
 
     def __getitem__(self, i):
         X, y = self.dataset[i]
@@ -217,19 +199,12 @@ class MultiBenchCrossSelf(MultiBench):
         aug_kwargs = MultiBenchAugmentations.parse_kwargs(dataset_kwargs)
         super().__init__(dataset, split, **dataset_kwargs)
         self.augment = MultiBenchAugmentations(**aug_kwargs)
-        self.img_transform = None
-        if isinstance(self.dataset, MultimodalManipulationDataset):  # removes img transform
-            self.img_transform = self.dataset.transform.transforms.pop(-1)
 
     def __getitem__(self, i):
         X, _ = self.dataset[i]
         assert len(X) == 2, f"Not implemented for {len(X)} modalities"
         aug1 = self.augment(X)
         aug2 = self.augment(X)
-        if self.img_transform is not None: # small hack
-            self.dataset.transform.transforms.append(self.img_transform)
-            X, _ = self.dataset[i]
-            self.img_transform = self.dataset.transform.transforms.pop(-1)
         return X[0], X[1], [aug1[0], aug2[0]], [aug1[1], aug2[1]]
 
     @staticmethod

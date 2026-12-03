@@ -8,8 +8,9 @@ import random
 from PIL import ImageFilter
 import torch.distributed as dist
 import torch.autograd as autograd
+from dataclasses import dataclass, field
 from omegaconf import DictConfig
-from typing import Tuple, List, Optional
+from typing import Any, Dict, Tuple, List, Optional
 from torch.optim.lr_scheduler import LRScheduler
 from pytorch_lightning import Callback
 from tensorboard.backend.event_processing import event_accumulator
@@ -110,12 +111,14 @@ class TextMasking(torch.nn.Module):
 class GaussianBlur(object):
     """Gaussian blur augmentation in SimCLR https://arxiv.org/abs/2002.05709"""
 
-    def __init__(self, sigma=[.1, 2.]):
+    def __init__(self, sigma=[.1, 2.], kernel_size=21):
         self.sigma = sigma
+        self.kernel_size = kernel_size
 
     def __call__(self, x):
         sigma = random.uniform(self.sigma[0], self.sigma[1])
-        x = x.filter(ImageFilter.GaussianBlur(radius=sigma))
+        import torchvision.transforms.functional as F
+        x = F.gaussian_blur(x, [self.kernel_size, self.kernel_size], [sigma, sigma])
         return x
 
 
@@ -521,3 +524,211 @@ def cosine_scheduler(base_value, final_value, epochs, niter_per_ep, warmup_epoch
     assert len(schedule) == epochs * niter_per_ep
     return schedule
 
+# Every run of the study reports here; the dataset is a tag, not a project.
+WANDB_PROJECT = "ReMM"
+
+
+@dataclass
+class RunIdentity:
+    """Identifiers of one experiment cell, shared by every W&B run it produces."""
+    name: str
+    group: str
+    job_type: str
+    tags: List[str] = field(default_factory=list)
+    config: Dict[str, Any] = field(default_factory=dict)
+
+    def wandb_kwargs(self) -> Dict[str, Any]:
+        """Extra kwargs for `WandbLogger` (forwarded to `wandb.init`)."""
+        return dict(tags=list(self.tags), group=self.group,
+                    job_type=self.job_type, config=dict(self.config))
+
+
+def build_run_identity(cfg: DictConfig,
+                       dataset: str,
+                       stage: str = "pretrain",
+                       task: Optional[str] = None,
+                       arm: Optional[str] = None,
+                       extra: Optional[Dict[str, Any]] = None,
+                       group_suffix: Optional[str] = None) -> RunIdentity:
+    """Build the W&B identity (name, tags, group, config) of a run.
+
+    Every run of the study reports into the single project `WANDB_PROJECT`, so the
+    dataset is what separates a cell from its twin on another benchmark: it is
+    required, it leads the name and the group, and it is always a tag. Tags are
+    `key:value` strings (filterable in the runs table with `tags`), while
+    `config["exp"]` holds the same fields typed, for numeric filters, grouping and
+    column sorting (`exp.seed`, ...).
+
+    `arm` names a within-dataset split that is not a different cell -- Trifeatures'
+    biased/unbiased pair. `extra` adds dataset-specific axes to the tags and the
+    typed config; `group_suffix` marks a variant of the pipeline itself.
+    """
+    lk = getattr(cfg.model.model, "loss_kwargs", None)
+    seed = int(cfg.seed)
+    # Only ReMM exposes the alignment/regularization axes. Baselines (CoMM, CLIP,
+    # CrossSelf) keep an identity built from the model name alone, so their runs
+    # stay comparable without borrowing loss axes they do not have.
+    has_loss_axes = lk is not None and getattr(lk, "reconstruction", None) is not None
+    rec = str(lk.reconstruction) if has_loss_axes else "na"
+    reg = str(lk.regularization) if has_loss_axes else "na"
+    reg_weight = str(lk.reg_weight) if has_loss_axes else "na"
+    stop_grad = bool(getattr(lk, "stop_grad", False)) if lk is not None else False
+
+    # The self-distillation family has its own axes: the objective replaces the
+    # reconstruction/regularization pair, and the augmentation is a real axis there
+    # because a cell may run with its own. Without them every MMSD cell would be
+    # named `MMSD_<arm>_s<seed>` and they would be indistinguishable.
+    objective = str(getattr(lk, "objective", "")) if lk is not None else ""
+    has_sd_axes = bool(objective)
+    aug = None
+    if has_sd_axes:
+        try:
+            aug_cfg = cfg.data.data_module.augment
+            aug = "-".join("none" if a is None else str(a) for a in aug_cfg) \
+                if aug_cfg is not None else "default"
+        except Exception:
+            aug = "default"
+
+    model = str(cfg.model.name)
+    family = {"ReMM": "remm", "MMSD": "mmsd", "FCL": "fcl"}.get(model, "baseline")
+    # FactorCL's module runs four objectives, so its variant is the cell.
+    fcl_variant = str(cfg.model.model.variant) if model == "FCL" else None
+
+    # One slug per experimental cell, so 360 runs can be grouped by cell in one
+    # click regardless of dataset, arm or seed.
+    if has_loss_axes:
+        cell = f"{rec}-{reg}-{reg_weight}"
+    elif has_sd_axes:
+        cell = f"mm-{objective}"
+    elif fcl_variant:
+        cell = f"fcl-{fcl_variant}"
+    else:
+        cell = model.lower()
+
+    # Seed excluded from the group so all seeds of a cell aggregate together.
+    group = f"{dataset}_{model}"
+    if has_loss_axes:
+        group += f"_{rec}_{reg}_{reg_weight}" + ("_sg" if stop_grad else "")
+    elif has_sd_axes:
+        group += f"_{objective}_aug-{aug}"
+    elif fcl_variant:
+        group += f"_{fcl_variant}"
+    if arm:
+        group += f"_{arm}"
+    if group_suffix:
+        group += f"_{group_suffix}"
+
+    tags = [
+        f"dataset:{dataset}",
+        f"family:{family}",
+        f"cell:{cell}",
+        f"model:{model}",
+        f"stage:{stage}",
+        f"rec:{rec}",
+        f"reg:{reg}",
+        f"regw:{reg_weight}",
+        f"seed:{seed}",
+    ]
+    if arm:
+        tags.append(f"arm:{arm}")
+    if has_sd_axes:
+        tags += [f"objective:{objective}", f"augment:{aug}"]
+    if fcl_variant:
+        tags.append(f"variant:{fcl_variant}")
+    if stop_grad:
+        tags.append("stop_grad")
+    if task is not None:
+        tags.append(f"task:{task}")
+    for k, v in (extra or {}).items():
+        tags.append(f"{k}:{v}")
+
+    config = {"exp": {
+        "dataset": dataset,
+        "family": family,
+        "cell": cell,
+        "arm": arm,
+        "model": model,
+        "stage": stage,
+        "task": task or "pretrain",
+        "reconstruction": rec,
+        "regularization": reg,
+        "reg_weight": float(lk.reg_weight) if has_loss_axes else None,
+        "seed": seed,
+        "group_suffix": group_suffix,
+        "stop_grad": stop_grad,
+        "objective": objective or None,
+        "augment": aug,
+        "group": group,
+        **(extra or {}),
+    }}
+
+    name = f"{group}_s{seed}" if task is None else f"{group}_s{seed}_{task}"
+    job_type = stage if task is None else f"{stage}_{task}"
+    return RunIdentity(name=name, group=group, job_type=job_type,
+                       tags=tags, config=config)
+
+
+import time
+
+def setup_resume(cfg: DictConfig, run_name: str) -> Tuple[str, str, Optional[str], str]:
+    """Everything a requeued job needs to continue instead of starting over.
+
+    SLURM requeues a preempted job with the same script and no warning, so a run
+    has to be able to find its own past on disk. `setup_results_dir` cannot serve
+    that: it stamps the directory with the wall clock, so a requeue lands in a
+    fresh one and the previous checkpoint becomes unreachable -- which is how a
+    run that had reached epoch 73 restarted from zero, twice.
+
+    The directory here is keyed on the run's identity instead, which is built from
+    (dataset, model, cell, seed) and is therefore stable across requeues by
+    construction.
+
+    Returns `(results_dir, ckpt_dir, ckpt_path, wandb_id)`:
+      * `ckpt_path` is `last.ckpt` when one exists and None on a first run, so it
+        can be handed straight to `trainer.fit`;
+      * `wandb_id` keeps every attempt writing into one W&B run instead of opening
+        a new one per requeue. It is generated once and stored beside the
+        checkpoints, so deleting the directory is what starts a genuinely new run.
+    """
+    repo_root = os.path.dirname(os.path.abspath(__file__))
+    results_dir = os.path.join(repo_root, "results", run_name)
+    if getattr(cfg, "exp_name", None) is not None:
+        results_dir = os.path.join(results_dir, cfg.exp_name)
+    ckpt_dir = os.path.join(results_dir, "checkpoints")
+    os.makedirs(ckpt_dir, exist_ok=True)
+
+    last = os.path.join(ckpt_dir, "last.ckpt")
+    ckpt_path = last if os.path.isfile(last) else None
+
+    # An explicit `wandb_id` override wins, then the stored one, then a fresh id.
+    id_file = os.path.join(results_dir, "wandb_id")
+    wandb_id = getattr(cfg, "wandb_id", None)
+    if wandb_id is None and os.path.isfile(id_file):
+        wandb_id = (open(id_file).read().strip() or None)
+    if wandb_id is None:
+        import wandb as _wandb
+        wandb_id = _wandb.util.generate_id()
+        with open(id_file, "w") as f:
+            f.write(wandb_id)
+    return results_dir, ckpt_dir, ckpt_path, wandb_id
+
+
+def setup_results_dir(cfg: DictConfig, run_name: str):
+    # Determine repository root
+    repo_root = os.path.dirname(os.path.abspath(__file__))
+    
+    if cfg.mode == "test":
+        if getattr(cfg, "ckpt_path", None) is None:
+            warnings.warn("`ckpt_path` is not set during testing.")
+            return os.path.join(repo_root, "results", "test_unknown")
+        else:
+            return os.path.join(os.path.dirname(cfg.ckpt_path), "test")
+            
+    timestamp = time.strftime("%Y%m%d_%H%M%S")
+    dir_name = f"{timestamp}_{run_name}"
+    results_dir = os.path.join(repo_root, "results", dir_name)
+    
+    if getattr(cfg, "exp_name", None) is not None:
+        results_dir = os.path.join(results_dir, cfg.exp_name)
+        
+    return results_dir

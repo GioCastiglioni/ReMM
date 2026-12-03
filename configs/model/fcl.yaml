@@ -1,0 +1,37 @@
+name: FCL
+
+# FactorCL (Liang et al., NeurIPS 2023) and the self-supervised baselines of its Tables 2 and 6,
+# ported from github.com/pliang279/FactorCL (pl_modules/fcl.py). A run is the authors' method end
+# to end: encoders, objective, optimizer, epochs and batch size come from `recipes` below, never
+# from the dataset's train config. Only the evaluation (splits, linear probe, seeds) is this study's.
+model:
+  _target_: pl_modules.fcl.FCL
+  variant: factorcl  # simclr | cross_self | cross_self_fact | factorcl
+  temperature: 0.5   # NT-Xent of the SimCLR-style losses, as their SupConModel
+  critic_hidden_dim: 512
+  critic_layers: 1
+  num_club_iter: 1
+
+# Per dataset, `nce` serves simclr, cross_self and cross_self_fact (their SupConModel recipe:
+# Adam at PyTorch's default lr) and `factorcl` serves factorcl. MOSI and UR-FUNNY come from their
+# MultiBench notebook (`dims` are the widths of the vision and text Transformers). MUStARD is not
+# in it and takes UR-FUNNY's, the dataset with the same features. MM-IMDb and Hateful Memes take
+# their IRFL notebook, the one image-text dataset they report: continued
+# self-supervised pre-training of CLIP ViT-B/32 (both towers, no labels), then the probe on the
+# frozen result.
+recipes:
+  mosi:
+    batch_size: 32
+    nce: {lr: 1e-3, epochs: 10, dims: [40, 40]}
+    factorcl: {lr: 1e-4, epochs: 100, dims: [40, 600]}
+  humor: &urfunny
+    batch_size: 128
+    nce: {lr: 1e-3, epochs: 100, dims: [40, 40]}
+    factorcl: {lr: 1e-4, epochs: 100, dims: [40, 40]}
+  sarcasm: *urfunny
+  mmimdb: &irfl
+    batch_size: 16
+    clip: openai/clip-vit-base-patch32
+    nce: {lr: 1e-6, epochs: 10}
+    factorcl: {lr: 1e-6, epochs: 10}
+  hateful_memes: *irfl

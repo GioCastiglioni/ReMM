@@ -1,6 +1,11 @@
 seed: 42
 mode: "train"
 
+# Fusion width: the token embeddings of both frozen encoders are 768-d (ViT-B/32 with
+# its projection head removed by models.vit, and the multilingual DistilBERT under
+# Sentence-BERT), so they enter the fusion as they are, with no latent converter.
+embed_dim: 768
+
 trainer:
   _target_: pytorch_lightning.Trainer
   accelerator: "auto" # Accelerator given to pytorch-lightning Trainer (eg `cpu` or `gpu`)
@@ -19,6 +24,7 @@ linear_probing:
   _target_: evaluation.linear_probe.LinearProbingCallback
   logging_level: "INFO"
   frequency: "by_epoch"
+  every_n_epochs: 1
   val_loaders: false # no validation set here
 
 optim:
@@ -44,6 +50,10 @@ hateful_memes:
     - _target_: models.transformer.LanguageEncoder # CLIP pre-trained text encoder
       model_name: clip-ViT-B-32-multilingual-v1 # pre-trained model (frozen)
       output_value: 'token_embeddings'
+      # CoMM appendix B.2: 15% of the input tokens are masked for raw text. The
+      # dataset's own text augmentation is the identity, so without this both
+      # views of a caption would be identical.
+      mask_prob: 0.15
       normalize_embeddings: true
       use_dataset_cache: false
       freeze: true
