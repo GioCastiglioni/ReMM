@@ -268,42 +268,6 @@ done
 
 **Ablation of self-distillation.** The variants of MM-DINO and MM-BYOL change the same keys as the `DINO` and `BYOL` overrides (`ema_base`, `bidirectional`, `unimodal_to_joint`, `freeze_last_layer_epochs`, `predictor_lr_mult`, `PROTOS`), each with its own `+group_suffix`.
 
-**Batch-size ablation** (not reported in the paper), on MOSI and UR-FUNNY. Every batch size drops the last incomplete batch of each epoch (`drop_last=true`), so that every step uses exactly `B` samples. The default protocol keeps that batch, so `B=64` runs here separately from the main table. The cost of a cell grows as the batch shrinks, since an epoch takes more steps, so the cells are grouped differently per batch size to fit 24-hour jobs. Measured on one H100 with five concurrent seeds:
-
-| Batch size | MOSI | UR-FUNNY |
-|---|---|---|
-| 4 | 7 cells in one job (~16 h) | one cell per job (12–15 h each) |
-| 16 | 7 cells in one job (~4.5 h) | `@negsamples` (~13 h) and `@gauss` (~11 h) in two jobs |
-| 64 | 7 cells in one job (~2 h) | 7 cells in one job (~7 h) |
-| 256 | 7 cells in one job (~1.5 h) | 7 cells in one job (~2.5 h) |
-| 1024 | — | 7 cells, seeds split 3 + 2 over two jobs |
-
-```sh
-# bs <dataset> <batch size> <cells> <job name> [seeds]
-bs() {
-  CELLS="$3" PROBE_EVERY=1000 \
-  HYDRA_EXTRA="data.data_module.batch_size=$2 +data.data_module.drop_last=true +group_suffix=bs$2" \
-    sbatch -J "$4" scripts/run_cell.sh "$1" - - - - "${5:-$SEEDS}"
-}
-
-for B in 4 16 64 256; do bs mosi $B "@negsamples @gauss" mosi_bs$B; done
-for B in 64 256; do bs humor $B "@negsamples @gauss" humor_bs$B; done
-bs humor 16 "@negsamples" humor_bs16_negs
-bs humor 16 "@gauss" humor_bs16_gauss
-for cell in cosine:neg-samples:1.0 cosine:neg-samples-dcl:1.0 cosine:neg-samples-cross:1.0 \
-            cosine:neg-samples-dcl-cross:1.0 mse:sigreg:0.05 mse:sigreg-permask:0.05 mse:visreg:9.0; do
-  bs humor 4 "remm:$cell" "humor_bs4_$(echo $cell | cut -d: -f2)"
-done
-```
-
-At `B=1024` the five seeds do not fit together in the memory of one 80 GB GPU, so they are split over two jobs:
-
-```sh
-for seeds in "42 1234 2026" "1 7"; do
-  bs humor 1024 "@negsamples @gauss" humor_bs1024 "$seeds"
-done
-```
-
 ## Analysis
 
 The scripts in [`analysis/`](analysis/) read the finished runs under `results/`:
